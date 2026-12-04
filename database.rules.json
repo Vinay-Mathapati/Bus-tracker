@@ -1,15 +1,39 @@
 {
   "rules": {
-    "buses":   { ".read": true, ".write": false },
-    "drivers": { "$uid": { ".read": "auth != null && auth.uid === $uid", ".write": false } },
+    "buses": { ".read": true, ".write": false },
+    "drivers": {
+      "$uid": {
+        ".read": "auth != null && auth.uid === $uid",
+        ".write": false
+      }
+    },
     "live": {
       "$busId": {
-        ".read": true,
+        ".read": "auth != null",
         ".write": "auth != null && root.child('drivers').child(auth.uid).child('buses').child($busId).val() === true",
         ".validate": "newData.hasChildren(['lat','lng','status','ts'])",
-        "lat":    { ".validate": "newData.isNumber() && newData.val() >= -90  && newData.val() <= 90" },
-        "lng":    { ".validate": "newData.isNumber() && newData.val() >= -180 && newData.val() <= 180" },
-        "status": { ".validate": "newData.isString() && (newData.val() === 'active' || newData.val() === 'ended' || newData.val() === 'offline')" }
+        "lat": {
+          ".validate": "newData.isNumber() && newData.val() >= -90 && newData.val() <= 90"
+        },
+        "lng": {
+          ".validate": "newData.isNumber() && newData.val() >= -180 && newData.val() <= 180"
+        },
+        "status": {
+          ".validate": "newData.isString() && (newData.val() === 'active' || newData.val() === 'ended' || newData.val() === 'offline')"
+        },
+        "ts": {
+          ".validate": "newData.isNumber()"
+        },
+        "speed": {
+          ".validate": "newData.isNumber() && newData.val() >= 0 && newData.val() <= 80"
+        },
+        "heading": {
+          ".validate": "newData.isNumber() && newData.val() >= 0 && newData.val() <= 360"
+        },
+        "reason": {
+          ".validate": "newData.isString() && newData.val().length <= 40"
+        },
+        "$other": { ".validate": false }
       }
     }
   }

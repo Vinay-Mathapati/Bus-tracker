@@ -1,4 +1,4 @@
-import { auth, db, haversine, fmtDistance, loadMaps } from "./shared.js";
+import { auth, db, haversine, fmtDistance, loadMaps, now, configIssue } from "./shared.js";
 import { signInAnonymously } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
 import { ref, get, onValue } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-database.js";
 
@@ -6,23 +6,53 @@ const $ = id => document.getElementById(id);
 const STALE_AFTER_MS = 30000;
 
 let maps, map, busMarker, destMarker, geofence, unsubscribe, tick;
-let bus = null, last = null;
+let bus = null, last = null, speedAvg = 0;
 
-init().catch(e => ($("msg").textContent = e.message));
+init().catch(showProblem);
+
+function showProblem(e) {
+  const sel = $("busSelect");
+  if (sel) sel.innerHTML = '<option value="">Buses unavailable</option>';
+  $("msg").textContent = e.message || String(e);
+}
 
 async function init() {
-  [maps] = await Promise.all([loadMaps(), signInAnonymously(auth).catch(() => {})]);
+  // A setup problem is shown but does not stop the map from drawing: the key
+  // may still be fine, and the message tells the owner what to paste in.
+  const issue = configIssue();
+  if (issue) showProblem(new Error(issue));
+
+  try {
+    [maps] = await Promise.all([loadMaps(), signInAnonymously(auth).catch(() => {})]);
+  } catch (e) {
+    if (!issue) showProblem(e);
+    return;
+  }
   map = new maps.Map($("map"), {
     center: { lat: 20.5937, lng: 78.9629 }, zoom: 5,
     mapTypeControl: false, streetViewControl: false, fullscreenControl: false
   });
+  if (issue) return;
 
-  const buses = (await get(ref(db, "buses"))).val() || {};
+  let buses;
+  try {
+    buses = (await get(ref(db, "buses"))).val() || {};
+  } catch (e) {
+    throw new Error("Could not read the bus list. Check the database URL in config.js and the Realtime Database rules.");
+  }
+
   const sel = $("busSelect");
+  const ids = Object.keys(buses);
+  if (!ids.length) {
+    sel.innerHTML = '<option value="">No buses set up yet</option>';
+    $("msg").textContent = "The buses list is empty. Import seed-data.json into the Realtime Database.";
+    return;
+  }
+
   sel.innerHTML = '<option value="">Select a bus</option>';
-  for (const [id, b] of Object.entries(buses)) {
+  for (const id of ids) {
     const o = document.createElement("option");
-    o.value = id; o.textContent = b.name; sel.appendChild(o);
+    o.value = id; o.textContent = buses[id].name || id; sel.appendChild(o);
   }
   sel.onchange = () => follow(sel.value, buses[sel.value]);
 
@@ -33,7 +63,10 @@ async function init() {
 function follow(id, b) {
   unsubscribe?.(); clearInterval(tick);
   busMarker?.setMap(null); destMarker?.setMap(null); geofence?.setMap(null);
-  last = null; bus = b;
+  // Drop the references too, otherwise the next bus reuses a marker that is no
+  // longer on the map and never appears.
+  busMarker = destMarker = geofence = null;
+  last = null; bus = b; speedAvg = 0;
   if (!id || !b) return setStatus("Select a bus", "");
   localStorage.setItem("busId", id);
 
@@ -59,7 +92,7 @@ function render() {
   if (last.status === "ended") return setStatus("Trip ended — bus has arrived", "");
   if (last.status === "offline") return setStatus("Driver went offline", "bad");
 
-  const age = Date.now() - (last.ts || 0);
+  const age = now() - (last.ts || 0);
   const pos = { lat: last.lat, lng: last.lng };
 
   if (!busMarker) {
@@ -74,8 +107,10 @@ function render() {
   }
 
   const dist = haversine(pos, bus.destination);
-  const ms = last.speed > 2 ? last.speed : 5.5;          // fall back to ~20 km/h
-  const mins = Math.max(1, Math.round(dist / ms / 60));
+  const rawSpeed = Number(last.speed);
+  const speed = Number.isFinite(rawSpeed) && rawSpeed > 0.5 ? rawSpeed : (speedAvg || 5.5);
+  speedAvg = speedAvg ? speedAvg * 0.8 + speed * 0.2 : speed;
+  const mins = Math.max(1, Math.round(dist / Math.max(speedAvg, 2) / 60));
   $("distance").textContent = fmtDistance(dist);
   $("eta").textContent = `~${mins} min`;
   $("updated").textContent = `Updated ${Math.max(0, Math.round(age / 1000))} s ago`;

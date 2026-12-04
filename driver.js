@@ -1,7 +1,7 @@
-import { auth, db, haversine, fmtDistance } from "./shared.js";
+import { auth, db, haversine, fmtDistance, configIssue } from "./shared.js";
 import { signInWithEmailAndPassword, signOut, onAuthStateChanged }
   from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
-import { ref, get, set, update, onDisconnect, serverTimestamp }
+import { ref, get, set, update, onDisconnect, onValue, serverTimestamp }
   from "https://www.gstatic.com/firebasejs/10.14.1/firebase-database.js";
 
 const $ = id => document.getElementById(id);
@@ -10,6 +10,7 @@ const ARRIVE_FIXES = 3;         // consecutive in-radius fixes before auto-endin
 
 let uid, bus, busId, watchId = null, wakeLock = null;
 let lastSent = 0, insideCount = 0;
+let tripActive = false, leftRadius = false;
 
 /* ---------- auth ---------- */
 $("loginBtn").onclick = async () => {
@@ -22,6 +23,9 @@ $("loginBtn").onclick = async () => {
 };
 $("logoutBtn").onclick = async () => { await endTrip("signed-out"); await signOut(auth); };
 
+const setupIssue = configIssue();
+if (setupIssue) $("loginMsg").textContent = setupIssue;
+
 onAuthStateChanged(auth, async user => {
   $("login").classList.toggle("hidden", !!user);
   $("panel").classList.toggle("hidden", !user);
@@ -31,38 +35,51 @@ onAuthStateChanged(auth, async user => {
 });
 
 async function loadBuses() {
-  const assigned = (await get(ref(db, `drivers/${uid}/buses`))).val() || {};
-  const ids = Object.keys(assigned).filter(k => assigned[k]);
-  const sel = $("busSelect");
-  sel.innerHTML = "";
-  if (!ids.length) {
-    $("tripMsg").textContent = "No bus is assigned to your account. Ask your admin.";
+  try {
+    const assigned = (await get(ref(db, `drivers/${uid}/buses`))).val() || {};
+    const ids = Object.keys(assigned).filter(k => assigned[k]);
+    const sel = $("busSelect");
+    sel.innerHTML = "";
+    if (!ids.length) {
+      $("tripMsg").textContent = "No bus is assigned to your account. Ask your admin.";
+      $("startBtn").disabled = true;
+      return;
+    }
+    // One round trip instead of one per bus.
+    const buses = await Promise.all(ids.map(id =>
+      get(ref(db, `buses/${id}`)).then(snap => [id, snap.val()]).catch(() => [id, null])));
+    for (const [id, b] of buses) {
+      const o = document.createElement("option");
+      o.value = id; o.textContent = b ? b.name : id;
+      sel.appendChild(o);
+    }
+    $("startBtn").disabled = false;
+  } catch (e) {
+    $("tripMsg").textContent = "Could not load your buses: " + e.message;
     $("startBtn").disabled = true;
-    return;
-  }
-  for (const id of ids) {
-    const b = (await get(ref(db, `buses/${id}`))).val();
-    const o = document.createElement("option");
-    o.value = id; o.textContent = b ? b.name : id;
-    sel.appendChild(o);
   }
 }
 
 /* ---------- trip ---------- */
 $("startBtn").onclick = async () => {
-  busId = $("busSelect").value;
-  bus = (await get(ref(db, `buses/${busId}`))).val();
-  if (!bus) { $("tripMsg").textContent = "Bus details not found."; return; }
-  if (!("geolocation" in navigator)) { $("tripMsg").textContent = "This device has no GPS."; return; }
+  try {
+    busId = $("busSelect").value;
+    bus = (await get(ref(db, `buses/${busId}`))).val();
+    if (!bus) { $("tripMsg").textContent = "Bus details not found."; return; }
+    if (!("geolocation" in navigator)) { $("tripMsg").textContent = "This device has no GPS."; return; }
+  } catch (e) {
+    $("tripMsg").textContent = "Could not read the bus details: " + e.message;
+    return;
+  }
 
-  insideCount = 0; lastSent = 0;
+  insideCount = 0; lastSent = 0; leftRadius = false;
   $("tripMsg").textContent = "";
   setUi(true);
+  tripActive = true;
 
   // If the driver's phone drops offline, mark the bus offline automatically.
-  onDisconnect(ref(db, `live/${busId}/status`)).set("offline");
-
-  try { wakeLock = await navigator.wakeLock?.request("screen"); } catch {}
+  armDisconnect();
+  await requestWakeLock();
 
   watchId = navigator.geolocation.watchPosition(onFix, onGpsError, {
     enableHighAccuracy: true, maximumAge: 0, timeout: 15000
@@ -70,6 +87,28 @@ $("startBtn").onclick = async () => {
 };
 
 $("stopBtn").onclick = () => endTrip("manual");
+
+/** onDisconnect handlers belong to one connection, so re-arm after every reconnect. */
+function armDisconnect() {
+  if (!busId) return;
+  onDisconnect(ref(db, `live/${busId}/status`)).set("offline").catch(() => {});
+}
+
+onValue(ref(db, ".info/connected"), snap => {
+  if (snap.val() === true && tripActive && busId) armDisconnect();
+});
+
+async function requestWakeLock() {
+  try {
+    wakeLock = await navigator.wakeLock?.request("screen");
+    wakeLock?.addEventListener("release", () => { wakeLock = null; });
+  } catch { wakeLock = null; }
+}
+
+// Coming back from the lock screen: the lock was released silently, ask again.
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible" && tripActive && !wakeLock) requestWakeLock();
+});
 
 async function onFix(pos) {
   const here = { lat: pos.coords.latitude, lng: pos.coords.longitude };
@@ -79,9 +118,9 @@ async function onFix(pos) {
   $("distance").textContent = fmtDistance(dist);
   $("speed").textContent = `${Math.round(kmh)} km/h`;
 
-  const now = Date.now();
-  if (now - lastSent >= SEND_EVERY_MS) {
-    lastSent = now;
+  const nowMs = Date.now();
+  if (nowMs - lastSent >= SEND_EVERY_MS) {
+    lastSent = nowMs;
     await set(ref(db, `live/${busId}`), {
       lat: here.lat, lng: here.lng,
       speed: pos.coords.speed ?? 0,
@@ -91,9 +130,13 @@ async function onFix(pos) {
     }).catch(e => ($("tripMsg").textContent = "Could not send location: " + e.message));
   }
 
-  // Geofence: auto-end after several consecutive fixes inside the radius.
-  insideCount = dist <= (bus.radius || 100) ? insideCount + 1 : 0;
-  if (insideCount >= ARRIVE_FIXES) {
+  // Geofence: auto-end only once the bus has left the radius and come back,
+  // so a trip that starts inside the destination circle does not end at once.
+  const inRadius = dist <= (bus.radius || 100);
+  if (!inRadius) { leftRadius = true; insideCount = 0; }
+  else insideCount += 1;
+
+  if (leftRadius && insideCount >= ARRIVE_FIXES) {
     await endTrip("arrived");
     $("tripMsg").textContent = `Trip ended automatically. You reached ${bus.destination.name}.`;
   }
@@ -107,7 +150,9 @@ function onGpsError(err) {
 
 async function endTrip(reason) {
   if (watchId !== null) { navigator.geolocation.clearWatch(watchId); watchId = null; }
+  tripActive = false; insideCount = 0;
   try { await wakeLock?.release(); } catch {}
+  wakeLock = null;
   if (busId) {
     await onDisconnect(ref(db, `live/${busId}/status`)).cancel().catch(() => {});
     await update(ref(db, `live/${busId}`), { status: "ended", reason, ts: serverTimestamp() }).catch(() => {});

@@ -28,6 +28,16 @@ An Android project is included in `/android`.
 - **Download APK**: Go to the **Actions** tab or **Releases** on your GitHub repository to download `BusTracker.apk` directly to your phone.
 - **Android Studio**: Open the `android/` folder in Android Studio and run/build directly. Location permissions are pre-configured.
 
+## If it does not work
+- **The bus dropdown stays on "Loading buses…"** — `config.js` is still holding placeholder values, so
+  Firebase never connects. The page now shows the reason under the map; fill in the web app config from
+  Firebase console → Project settings and reload.
+- **"This page can't load Google Maps correctly"** — the Maps key is not cleared for production. In Google
+  Cloud console: enable billing, enable *Maps JavaScript API* for that key, and add the site's domain as an
+  HTTP referrer restriction.
+- **The map works but the bus is missing** — check the database rules were pasted into Firebase and published,
+  and that `seed-data.json` was imported with a real driver UID.
+
 ## How it works
 Driver phone → `watchPosition` → writes `/live/{busId}` every 3 s →
 students subscribe with `onValue` → marker moves instantly.
